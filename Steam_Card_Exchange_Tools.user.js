@@ -3,7 +3,7 @@
 // @namespace Steam Card Exchange Tools
 // @author Laurvin
 // @description A set of tools to make using SCE easier. Adds a Set Worth column to both pages, adds trade buttons to trade directly from the table, a Sync button to synchronize the Watchlist with your actual owned cards, a Booster Pack value calculator on the Inventory page, and it auto-populates Steam Trade Offers made via the buttons. Note that you need to be logged into the Steam Community page for most of it to work and you need to be logged into the Steam Store for Booster Value calculation to work. Steam usually only let's you stay logged in for about 24 hours if you don't visit the site.
-// @version 13.5
+// @version 13.6
 // @icon https://i.imgur.com/XYzKXzK.png
 // @downloadURL https://github.com/Laurvin/Steam-Card-Exchange-Tools/raw/master/Steam_Card_Exchange_Tools.user.js
 // @updateURL https://github.com/Laurvin/Steam-Card-Exchange-Tools/raw/master/Steam_Card_Exchange_Tools.user.js
@@ -39,7 +39,7 @@
     const TABLE_ID = IS_WATCHLIST ? 'private_watchlist' : 'inventorylist';
 
     // Script version shown in the status bar and the SCE toolbar button.
-    const SCRIPT_VERSION = '13.5';
+    const SCRIPT_VERSION = '13.6';
 
     // GM storage key a trade tab writes to (refreshed every ~250ms) while it's
     // actively waiting on Steam inventories to load. The SCE Watchlist/
@@ -214,7 +214,7 @@
         // Me page exists; kept as a separate span now so a href can be added
         // without touching the surrounding text later.
         intro.innerHTML =
-            '<p><span id="sce-settings-readme-link">See the full Read Me on GitHub.</span></p>' +
+            '<p><a id="sce-settings-readme-link" href="https://github.com/Laurvin/Steam-Card-Exchange-Tools/" target="_blank" rel="noopener">See the full Read Me on GitHub.</a></p>' +
             '<p>Hover over the options below for more information.</p>';
         body.appendChild(intro);
 
@@ -586,7 +586,8 @@
             }
             #sce-settings-intro p { margin: 0 0 6px 0; }
             #sce-settings-intro p:last-child { margin-bottom: 0; }
-            #sce-settings-readme-link { color: #6cb2ff; }
+            #sce-settings-readme-link { color: #6cb2ff; text-decoration: none; }
+            #sce-settings-readme-link:hover { text-decoration: underline; }
             .sce-settings-row {
                 display: grid;
                 grid-template-columns: 1fr 150px;
@@ -1407,13 +1408,22 @@
         else btn.classList.remove('sce-completes-badge');
     }
 
-    // True if buying `selectedItems` would leave the user holding more cards
-    // than useful for the max badge level (5) — i.e. the resulting number of
-    // craftable badges (min count across all card types, after the trade)
-    // would exceed badgesLeft. Only used by the G/Buy button, which — unlike
-    // L — intentionally keeps buying past what's needed for remaining
-    // badges; this flags when that's happening so it's visible, not to stop it.
+    // True if buying `selectedItems` leaves the user holding more cards than
+    // useful for the max badge level (5). Two cases:
+    //   - badgesLeft === 0 (already at level 5): ANY card obtained at all is
+    //     surplus — zero more are needed, so no further check is required.
+    //     (Bug fix: the old version only flagged this when the trade
+    //     completed a full extra set, which meant a single-card buy while
+    //     sitting at level 5 — the common case — never turned red.)
+    //   - badgesLeft > 0: flags when this SPECIFIC trade would let the user
+    //     craft MORE badges than they still need (resulting min count across
+    //     all card types, after the trade, exceeds badgesLeft).
+    // Only used by the G/Buy button, which — unlike L — intentionally keeps
+    // buying past what's needed for remaining badges; this flags when that's
+    // happening so it's visible, not to stop it.
     function wouldExceedBadgeCap(ownedCounts, selectedItems, badgesLeft) {
+        if (selectedItems.length === 0) return false;
+        if (badgesLeft === 0) return true;
         const afterCounts = Object.assign({}, ownedCounts);
         selectedItems.forEach(function (item) {
             const key = normalizeName(item.name);
