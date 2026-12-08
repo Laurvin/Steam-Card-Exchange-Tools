@@ -3,7 +3,7 @@
 // @namespace Steam Card Exchange Tools
 // @author Laurvin
 // @description A set of tools to make using SCE easier. Adds a Set Worth column to both pages, adds trade buttons to trade directly from the table, a Sync button to synchronize the Watchlist with your actual owned cards, a Booster Pack value calculator on the Inventory page, and it auto-populates Steam Trade Offers made via the buttons. Note that you need to be logged into the Steam Community page for most of it to work and you need to be logged into the Steam Store for Booster Value calculation to work. Steam usually only let's you stay logged in for about 24 hours if you don't visit the site.
-// @version 13.6
+// @version 14.1
 // @icon https://i.imgur.com/XYzKXzK.png
 // @downloadURL https://github.com/Laurvin/Steam-Card-Exchange-Tools/raw/master/Steam_Card_Exchange_Tools.user.js
 // @updateURL https://github.com/Laurvin/Steam-Card-Exchange-Tools/raw/master/Steam_Card_Exchange_Tools.user.js
@@ -39,7 +39,7 @@
     const TABLE_ID = IS_WATCHLIST ? 'private_watchlist' : 'inventorylist';
 
     // Script version shown in the status bar and the SCE toolbar button.
-    const SCRIPT_VERSION = '13.6';
+    const SCRIPT_VERSION = '14.1';
 
     // GM storage key a trade tab writes to (refreshed every ~250ms) while it's
     // actively waiting on Steam inventories to load. The SCE Watchlist/
@@ -50,6 +50,20 @@
     // Quick-Trade) trades to fail with sustained 429s.
     const TRADE_LOADING_HEARTBEAT_KEY = 'sce_trade_loading';
     const TRADE_LOADING_HEARTBEAT_FRESH_MS = 5000;
+
+    // Page-level 429 retry for Steam's paged inventory loading on the trade
+    // page (values taken from STM). Every 429 is logged to the console so
+    // these can be tuned. INVENTORY_STALL_MS: abort when no inventory page
+    // has completed or been retried for this long. INVENTORY_SAFETY_CAP_MS:
+    // absolute limit for the whole wait.
+    const INVENTORY_429_RETRY_DELAY_MS = 45000;
+    const INVENTORY_429_MAX_RETRIES = 3;
+    const INVENTORY_STALL_MS = 3 * 60 * 1000;
+    const INVENTORY_SAFETY_CAP_MS = 15 * 60 * 1000;
+
+    // SYNC (own inventory paging): per-request timeout and delay between pages.
+    const SYNC_PAGE_TIMEOUT_MS = 30000;
+    const SYNC_PAGE_DELAY_MS = 1500;
 
     // Set to false to suppress the blue/red status bar on the Steam trade page.
     const STATUS_BAR_ENABLED = true;
@@ -974,7 +988,9 @@
         }
 
         try {
-            const data = await gmFetch('https://store.steampowered.com/dynamicstore/userdata/');
+            const data = await gmFetch('https://store.steampowered.com/dynamicstore/userdata/', {
+                headers: { Referer: 'https://store.steampowered.com/' }
+            });
             if (!data.rgOwnedApps || data.rgOwnedApps.length === 0) {
                 alert('You need to be logged into the Steam Store in this browser for this to work. You will likely also have to restart your browser.');
                 restoreBooster('Booster Values');
@@ -1415,20 +1431,51 @@
     //     (Bug fix: the old version only flagged this when the trade
     //     completed a full extra set, which meant a single-card buy while
     //     sitting at level 5 — the common case — never turned red.)
-    //   - badgesLeft > 0: flags when this SPECIFIC trade would let the user
+    //   - badgesLeft > 0 and the user already holds enough for all remaining
+    //     badges (current min count across all card types >= badgesLeft):
+    //     same situation as above, one badge earlier — any card obtained is
+    //     surplus. Without this, buying extra copies of a card that sits
+    //     above the minimum never moved the min and so was never flagged.
+    //   - the user already holds at least badgesLeft x setSize cards in
+    //     total (more than needed for the remaining badges, just not
+    //     spread into a full set) and the trade buys no card of a type
+    //     currently at 0: it only adds to the surplus. Filling a missing
+    //     type is exempt (that is what L is for, and it can complete a
+    //     badge).
+    //   - every card in the trade is surplus: a card is useful only while
+    //     the user holds fewer than badgesLeft copies of that card type
+    //     (counting earlier picks of the same type in this trade). This
+    //     covers an uneven spread where one type is still missing (and not
+    //     buyable), so the min count stays below badgesLeft even though
+    //     every buyable type is already covered.
+    //   - otherwise: flags when this SPECIFIC trade would let the user
     //     craft MORE badges than they still need (resulting min count across
     //     all card types, after the trade, exceeds badgesLeft).
     // Only used by the G/Buy button, which — unlike L — intentionally keeps
     // buying past what's needed for remaining badges; this flags when that's
     // happening so it's visible, not to stop it.
-    function wouldExceedBadgeCap(ownedCounts, selectedItems, badgesLeft) {
+    function wouldExceedBadgeCap(ownedCounts, selectedItems, badgesLeft, setSize) {
         if (selectedItems.length === 0) return false;
         if (badgesLeft === 0) return true;
+        const ownedValues = Object.values(ownedCounts);
+        if (ownedValues.length > 0 && Math.min.apply(null, ownedValues) >= badgesLeft) return true;
+        const totalOwned = ownedValues.reduce(function (a, b) { return a + b; }, 0);
+        const cardsNeeded = badgesLeft * (setSize || ownedValues.length);
+        if (totalOwned >= cardsNeeded) {
+            const fillsMissingType = selectedItems.some(function (item) {
+                return !ownedCounts[normalizeName(item.name)];
+            });
+            if (!fillsMissingType) return true;
+        }
         const afterCounts = Object.assign({}, ownedCounts);
+        let anyUseful = false;
         selectedItems.forEach(function (item) {
             const key = normalizeName(item.name);
-            afterCounts[key] = (afterCounts[key] || 0) + 1;
+            const have = afterCounts[key] || 0;
+            if (have < badgesLeft) anyUseful = true;
+            afterCounts[key] = have + 1;
         });
+        if (!anyUseful) return true;
         const values = Object.values(afterCounts);
         if (values.length === 0) return false;
         const badgesCraftableAfter = Math.min.apply(null, values);
@@ -1451,7 +1498,10 @@
     //   Cards Owned/Set Size: <total owned before this trade>/<set size>
     //   Getting card(s) (currently owned):
     //   <count getting> x <Card name> (<currently owned copies of this card>)   [one per line]
-    function buildGetButtonTitle(badgeLevel, setSize, totalOwned, selectedItems, ownedCounts) {
+    // When giveItems is passed (give-alongside-buy), a second block follows:
+    //   Giving card(s) (currently owned):
+    //   <count giving> x <Card name> (<currently owned copies of this card>)   [one per line]
+    function buildGetButtonTitle(badgeLevel, setSize, totalOwned, selectedItems, ownedCounts, giveItems) {
         const order = [];
         const counts = {};
         const namesByKey = {};
@@ -1463,10 +1513,26 @@
         const cardLines = order.map(function (key) {
             return counts[key] + ' x ' + namesByKey[key] + ' (' + (ownedCounts[key] || 0) + ')';
         }).join('\n');
-        return 'Badge level: ' + badgeLevel + '\n'
+        let title = 'Badge level: ' + badgeLevel + '\n'
             + 'Cards Owned/Set Size: ' + totalOwned + '/' + setSize + '\n'
             + 'Getting card(s) (currently owned):\n'
             + cardLines;
+        if (giveItems && giveItems.length > 0) {
+            title += '\nGiving card(s) (currently owned):\n'
+                + giveItems.map(function (g) {
+                    return g.count + ' x ' + g.name + ' (' + (ownedCounts[normalizeName(g.name)] || 0) + ')';
+                }).join('\n');
+        }
+        return title;
+    }
+
+    // S button for a game where no cards are owned any more: red (same style
+    // as the other "nothing useful to do" red state) with an explanatory title.
+    function setButtonNoCardsOwned(btn) {
+        btn.classList.remove('yellow');
+        applyExceedsBadgeCapStyle(btn, true);
+        btn.title = 'You no longer own any cards for this game, so there is nothing to sell. '
+            + 'The game will be removed from the table on the next Sync.';
     }
 
     function setButtonYellow(btn, reason) {
@@ -1499,7 +1565,10 @@
             const ownedCounts = gcData.ownedCounts; // { normalizedName: count }
             const totalOwnedThisGame = Object.values(ownedCounts)
                 .reduce(function (sum, n) { return sum + n; }, 0);
-            if (totalOwnedThisGame === 0) return; // nothing owned — button falls back to click-time path
+            if (totalOwnedThisGame === 0) {
+                setButtonNoCardsOwned(btn);
+                return;
+            }
 
             const sceData = await fetchSceGamePage(appId);
             if (!sceData.botUrl || sceData.cards.length === 0) return;
@@ -1699,7 +1768,7 @@
                 const uniqueG = new Set(selectedG.map(function(c){return normalizeName(c.name);})).size;
                 btnG.textContent = 'B: ' + selectedG.length + ' (' + uniqueG + ')';
                 btnG.title = buildGetButtonTitle(gcData.badgeLevel, setSize, totalOwned, selectedG, ownedCounts);
-                if (wouldExceedBadgeCap(ownedCounts, selectedG, badgesLeft)) {
+                if (wouldExceedBadgeCap(ownedCounts, selectedG, badgesLeft, setSize)) {
                     applyExceedsBadgeCapStyle(btnG, true);
                     applyCompletesBadgeStyle(btnG, false);
                 } else {
@@ -1803,7 +1872,7 @@
                 const uniqueM = new Set(selectedM.map(function(c){return normalizeName(c.name);})).size;
                 const sellSuffix = giveResult.giveTotal > 0 ? ' +S' + giveResult.giveTotal : '';
                 btnM.textContent = 'L: ' + selectedM.length + ' (' + uniqueM + ')' + sellSuffix;
-                btnM.title = buildGetButtonTitle(gcData.badgeLevel, setSize, totalOwned, selectedM, ownedCounts);
+                btnM.title = buildGetButtonTitle(gcData.badgeLevel, setSize, totalOwned, selectedM, ownedCounts, giveResult.giveItems);
                 applyCompletesBadgeStyle(btnM, wouldCompleteBadge(ownedCounts, selectedM));
                 // Colour matches the CN column: based on cardsNeededForNextBadge
                 // (how close the user is to completing the set), not how many
@@ -1871,7 +1940,7 @@
                 return;
             }
             btn.title = buildGetButtonTitle(gcData.badgeLevel, setSize, totalOwned, selected, ownedCounts);
-            if (wouldExceedBadgeCap(ownedCounts, selected, badgesLeft)) {
+            if (wouldExceedBadgeCap(ownedCounts, selected, badgesLeft, setSize)) {
                 applyExceedsBadgeCapStyle(btn, true);
                 applyCompletesBadgeStyle(btn, false);
             } else {
@@ -1992,7 +2061,6 @@
             }
             btn.dataset.lCn = cardsNeededForNextBadge; // persists for finally restore
             applyLButtonStyle(btn, cardsNeededForNextBadge);
-            btn.title = buildGetButtonTitle(gcData.badgeLevel, setSize, totalOwned, selected, ownedCounts);
             applyCompletesBadgeStyle(btn, wouldCompleteBadge(ownedCounts, selected));
 
             // Give-alongside-buy is only safe in Situation B — see
@@ -2002,6 +2070,7 @@
             const giveResult = shortOfSetSize
                 ? { giveItems: [], giveTotal: 0 }
                 : computeGiveAlongsideBuy(ownedCounts, sceData.cards, selected.length);
+            btn.title = buildGetButtonTitle(gcData.badgeLevel, setSize, totalOwned, selected, ownedCounts, giveResult.giveItems);
             // (giveTotal is recomputed from td.giveItems in the finally block
             // below, not read back from this button — no need to store it.)
 
@@ -2066,7 +2135,8 @@
             const totalOwnedThisGame = Object.values(ownedCounts)
                 .reduce(function (sum, n) { return sum + n; }, 0);
             if (totalOwnedThisGame === 0) {
-                throw new Error('You do not own any cards for this game.');
+                setButtonNoCardsOwned(btn);
+                return;
             }
 
             const currentCredits = getCurrentCredits();
@@ -2262,7 +2332,10 @@
     // page fetch per game precomputed, scoped exactly to that game.
     async function fetchGamecards(steamId, appId) {
         const url = 'https://steamcommunity.com/profiles/' + steamId + '/gamecards/' + appId;
-        const html = await gmFetch(url, { raw: true });
+        const html = await gmFetch(url, {
+            raw: true,
+            headers: { Referer: 'https://steamcommunity.com/profiles/' + steamId + '/badges/' }
+        });
         const doc = new DOMParser().parseFromString(html, 'text/html');
 
         let badgeLevel = 0;
@@ -2454,7 +2527,7 @@
             let url = 'https://steamcommunity.com/inventory/' + steamId + '/753/6?l=english&count=2500';
             if (startAssetId) url += '&start_assetid=' + startAssetId;
 
-            const data = await gmFetch(url, { headers: { Referer: referer } });
+            const data = await gmFetch(url, { headers: { Referer: referer }, timeout: SYNC_PAGE_TIMEOUT_MS });
             if (!data || !data.success) {
                 const detail = data ? JSON.stringify(data).substring(0, 200) : '(empty response)';
                 throw new Error('Steam reported a failure for the inventory request. ' + detail);
@@ -2464,7 +2537,7 @@
 
             if (data.more_items && data.last_assetid) {
                 startAssetId = data.last_assetid;
-                await sleep(1000);
+                await sleep(SYNC_PAGE_DELAY_MS);
             } else {
                 $('#sce-s-pages').append('.');
                 break;
@@ -2727,6 +2800,10 @@
         let tradeData;
         try { tradeData = JSON.parse(stored); } catch (_) { GM_deleteValue('sce_trade_' + tradeId); return; }
 
+        // Install the page-level 429 retry hook as early as possible so it also
+        // sees inventory loads that Steam started on its own.
+        installInventoryLoaderHook();
+
         // ── INTENT LOG – runs immediately, regardless of whether inventories load ──
         console.log('SCE Tools [TRADE]: script loaded, tradeId=' + tradeId);
         console.log('SCE Tools [TRADE]: type=' + tradeData.type
@@ -2801,7 +2878,7 @@
         }
 
         try {
-            const users = await waitForBothInventories(tradeData.type);
+            const users = await waitForBothInventories(tradeData, setStatus);
 
             if (tradeData.type === 'get') {
                 setStatus('SCE Tools (v' + SCRIPT_VERSION + '): adding ' + tradeData.items.length + ' item(s) to Trading Card Exchange [BOT]\u2019s Items\u2026', '#1a9fff');
@@ -2914,36 +2991,181 @@
         }
     }
 
-    // Waits for unsafeWindow.UserYou and UserThem to exist, then polls until
-    // both Steam (753) context-6 inventories are loaded.
+    // Page-level 429 retry hook for Steam's inventory loader.
     //
-    // Key behaviours that make this reliable:
+    // This function is NOT run in the userscript sandbox: installInventoryLoaderHook
+    // stringifies it and injects it into the page, so it must stay completely
+    // self-contained (no references to anything outside its own body).
     //
-    // 1. TradePageSelectInventory is called once to establish the context and
-    //    kick off the initial load of the bot's inventory.
+    // Steam pages a partner inventory in 2000-item pages (the SCE bot has over
+    // 60,000 items, so one load is 30+ requests). When any page returns 429,
+    // Steam's own handler treats the whole load as failed. Restarting the whole
+    // load from the outside re-fires that burst, so instead this hook retries
+    // only the page that was rate-limited, after a delay, and resumes the
+    // paging where it left off. Adapted from the STM userscript.
     //
-    // 2. loadInventory is called every RETRY_INTERVAL ms on any user whose
-    //    inventory is still missing and not currently in flight.  Steam often
-    //    returns "inventory unavailable" silently (cLoadsInFlight drops to 0
-    //    but inventory stays null); without periodic retries we time out.
-    //    This mirrors exactly what the STM userscript does.
-    //
-    // 3. A visibilitychange listener immediately re-triggers loading when the
-    //    user switches to this tab.  Chrome throttles setTimeout in background
-    //    tabs to ~1 s minimum, so the effective retry rate in the background
-    //    can be much lower than the nominal RETRY_INTERVAL; switching to the
-    //    tab is the fastest way to unblock a stalled load.
-    //
-    // 4. Sleep is 1 second (not 500 ms) to be realistic about background-tab
-    //    throttling – a shorter value is aspirational, not actual.
-    //
-    // 5. Total deadline is 90 seconds to allow for genuinely slow inventories
-    //    (the SCE bot has ~3 500 items; some bots exceed 10 000).
-    async function waitForBothInventories(tradeType) {
-        const deadline = Date.now() + 90000;
+    // State is exposed on window.SCE_INVENTORY_LOADER and read by the
+    // userscript through unsafeWindow.
+    function sceInventoryLoaderPageHook(config) {
+        var win = window;
+        if (win.SCE_INVENTORY_LOADER) return;
+        if (typeof win.RequestFullInventory !== 'function'
+            || typeof win.ContinueFullInventoryRequestIfNecessary !== 'function'
+            || !win.Ajax || typeof win.Ajax.Request !== 'function') return;
+
+        function newSide() {
+            return { status: 'idle', pages: 0, items: 0, retries: 0, retryAt: 0, error: '', rateLimited: false };
+        }
+
+        var state = {
+            installed: true,
+            failed: false,
+            lastProgressAt: Date.now(),
+            you: newSide(),
+            them: newSide()
+        };
+        win.SCE_INVENTORY_LOADER = state;
+
+        var origRequest = win.RequestFullInventory;
+        var origContinue = win.ContinueFullInventoryRequestIfNecessary;
+
+        function sideOf(url) {
+            return String(url).indexOf('partnerinventory') !== -1 ? 'them' : 'you';
+        }
+
+        function markFailed(side, message, rateLimited) {
+            var s = state[side];
+            s.status = 'failed';
+            s.error = message;
+            s.rateLimited = rateLimited;
+            state.failed = true;
+            state.lastProgressAt = Date.now();
+        }
+
+        win.RequestFullInventory = function (url) {
+            var s = state[sideOf(url)];
+            if (s.status === 'idle') {
+                s.status = 'loading';
+                state.lastProgressAt = Date.now();
+            }
+            return origRequest.apply(this, arguments);
+        };
+
+        // Signature (Steam's economy.js): ( transport, mergedResponse, strURL,
+        // oParams, fOnSuccess, fOnFailure, fOnComplete ). Steam calls it by its
+        // global name for every page, so replacing the window property also
+        // covers loads that started before this hook was installed.
+        win.ContinueFullInventoryRequestIfNecessary = function (transport, merged, url, params) {
+            var side = sideOf(url);
+            var s = state[side];
+            var httpStatus = transport ? transport.status : 0;
+            var page = s.pages + 1;
+
+            if (httpStatus === 429) {
+                if (s.retries < config.maxRetries) {
+                    s.retries++;
+                    s.status = 'retrying';
+                    s.retryAt = Date.now() + config.retryDelay;
+                    state.lastProgressAt = Date.now();
+                    console.log('SCE Tools [429]: ' + side + ' inventory page ' + page
+                        + ' rate-limited, retrying in ' + (config.retryDelay / 1000)
+                        + ' s (attempt ' + s.retries + '/' + config.maxRetries + ')');
+                    var args = Array.prototype.slice.call(arguments);
+                    // Steam's own handler is NOT called while retrying.
+                    setTimeout(function () {
+                        s.status = 'loading';
+                        s.retryAt = 0;
+                        state.lastProgressAt = Date.now();
+                        new win.Ajax.Request(url, {
+                            method: 'get',
+                            parameters: params,
+                            onComplete: function (newTransport) {
+                                var nextArgs = args.slice();
+                                nextArgs[0] = newTransport;
+                                win.ContinueFullInventoryRequestIfNecessary.apply(win, nextArgs);
+                            }
+                        });
+                    }, config.retryDelay);
+                    return;
+                }
+                console.log('SCE Tools [429]: ' + side + ' inventory page ' + page
+                    + ' still rate-limited after ' + config.maxRetries + ' retries, giving up');
+                markFailed(side, 'still rate-limited (HTTP 429) on page ' + page
+                    + ' after ' + config.maxRetries + ' retries', true);
+                return origContinue.apply(this, arguments);
+            }
+
+            var ok = !!(transport && transport.responseJSON && transport.responseJSON.success);
+            if (!ok) {
+                markFailed(side, 'Steam returned an error (HTTP ' + httpStatus + ') on page ' + page, false);
+            }
+            var result = origContinue.apply(this, arguments);
+            if (ok) {
+                s.pages++;
+                s.retries = 0;
+                s.status = transport.responseJSON.more ? 'loading' : 'done';
+                if (merged && merged.rgInventory) s.items = Object.keys(merged.rgInventory).length;
+                state.lastProgressAt = Date.now();
+            }
+            return result;
+        };
+    }
+
+    // Injects sceInventoryLoaderPageHook into the page context (same technique
+    // as STM). Returns true when window.SCE_INVENTORY_LOADER exists afterwards.
+    // If it returns false, waitForBothInventories falls back to the legacy loop.
+    function installInventoryLoaderHook() {
+        try {
+            if (unsafeWindow.SCE_INVENTORY_LOADER) return true;
+            const script = document.createElement('script');
+            script.textContent = '(' + sceInventoryLoaderPageHook.toString() + ')('
+                + JSON.stringify({ retryDelay: INVENTORY_429_RETRY_DELAY_MS, maxRetries: INVENTORY_429_MAX_RETRIES }) + ');';
+            (document.head || document.documentElement).appendChild(script);
+            script.remove();
+            const ok = !!unsafeWindow.SCE_INVENTORY_LOADER;
+            console.log('SCE Tools [TRADE]: page-level inventory loader hook ' + (ok ? 'installed.' : 'not installed (Steam functions missing), using the legacy retry loop.'));
+            return ok;
+        } catch (err) {
+            console.warn('SCE Tools [TRADE]: could not install the inventory loader hook:', err.message);
+            return false;
+        }
+    }
+
+    function hasInventoryObject(user) {
+        const ctx = user.rgContexts && user.rgContexts[753] && user.rgContexts[753][6];
+        return !!(ctx && ctx.inventory);
+    }
+
+    // Asks Steam to load one user's Steam (753) context-6 inventory.
+    // Prefers the direct loadInventory call (same as STM) when the context
+    // already exists; falls back to TradePageSelectInventory otherwise.
+    function triggerInventoryLoad(user) {
+        try {
+            if (user.rgContexts && user.rgContexts[753] && user.rgContexts[753][6]) {
+                user.loadInventory(753, 6);
+            } else {
+                unsafeWindow.TradePageSelectInventory(user, 753, '6');
+            }
+        } catch (_) {
+            try { unsafeWindow.TradePageSelectInventory(user, 753, '6'); } catch (_) {}
+        }
+    }
+
+    // Waits for Steam's user objects, then until the inventories this trade
+    // actually needs are loaded:
+    //   - the bot's inventory (UserThem) for every trade except pure gives
+    //   - your own inventory (UserYou) only for pure gives and for
+    //     sell-alongside-buy trades (tradeData.giveItems)
+    // Each needed side is requested once. 429s are retried page by page inside
+    // the page (see sceInventoryLoaderPageHook); this function only watches the
+    // hook's state, shows progress, and aborts when the hook reports a failure.
+    // If the hook could not be installed, the legacy 8-second restart loop is used.
+    async function waitForBothInventories(tradeData, setStatus) {
+        const tradeType = tradeData.type;
+        const objectsDeadline = Date.now() + 90000;
 
         // Phase 1: wait for Steam's user objects to appear in the page scope.
-        while (Date.now() < deadline) {
+        while (Date.now() < objectsDeadline) {
             if (typeof unsafeWindow.UserYou !== 'undefined' &&
                 typeof unsafeWindow.UserThem !== 'undefined') break;
             await sleep(500);
@@ -2958,13 +3180,107 @@
         const UserYou = unsafeWindow.UserYou;
         const UserThem = unsafeWindow.UserThem;
 
-        // Phase 2: trigger + poll until required inventories are populated.
-        //
-        // For GIVE trades, injectGiveItems only reads UserYou – we don't need
-        // the bot's inventory at all.  Waiting for UserThem would block the
-        // script even after the user manually loads their own inventory.
-        // For GET trades, we need both (bot's inventory is the source of items).
         const needBotInventory = tradeType !== 'give';
+        const needYouInventory = tradeType === 'give'
+            || !!(tradeData.giveItems && tradeData.giveItems.length > 0);
+
+        const loader = unsafeWindow.SCE_INVENTORY_LOADER;
+        if (!loader || !loader.installed) {
+            return waitForInventoriesLegacy(UserYou, UserThem, needBotInventory, needYouInventory);
+        }
+
+        // Phase 2: request each needed side once, then watch the hook.
+        const sides = [];
+        if (needBotInventory) sides.push({ key: 'them', label: 'Their', who: 'the other party\u2019s', user: UserThem });
+        if (needYouInventory) sides.push({ key: 'you', label: 'Your', who: 'your', user: UserYou });
+
+        function isReady(user) {
+            const ctx = user.rgContexts && user.rgContexts[753] && user.rgContexts[753][6];
+            return !!(ctx && ctx.inventory && user.cLoadsInFlight === 0);
+        }
+
+        function describeSide(side) {
+            const s = loader[side.key];
+            if (s.status === 'retrying') {
+                const secs = Math.max(0, Math.ceil((s.retryAt - Date.now()) / 1000));
+                return 'Steam is limiting requests, retrying ' + side.label.toLowerCase() + ' inventory page '
+                    + (s.pages + 1) + ' in ' + secs + ' s (attempt ' + s.retries + '/' + INVENTORY_429_MAX_RETRIES + ')';
+            }
+            if (s.pages > 0) {
+                return side.label + ' inventory: page ' + s.pages + ', ' + s.items + ' items so far';
+            }
+            return side.label + ' inventory: waiting for the first page';
+        }
+
+        // Your own inventory is small and Steam may already be loading it, so
+        // it only gets requested when it is needed and not yet on its way.
+        if (needYouInventory && !hasInventoryObject(UserYou)) {
+            triggerInventoryLoad(UserYou);
+        }
+
+        // Short pause before the bot's first request, as before (STM waits
+        // 500 ms before its first inventory check).
+        await sleep(750);
+        if (needBotInventory && !hasInventoryObject(UserThem)) {
+            triggerInventoryLoad(UserThem);
+        }
+
+        const startedAt = Date.now();
+        let lastText = '';
+        try {
+            while (Date.now() - startedAt < INVENTORY_SAFETY_CAP_MS) {
+                let allReady = true;
+                const lines = [];
+                for (let i = 0; i < sides.length; i++) {
+                    const side = sides[i];
+                    const s = loader[side.key];
+                    if (s.status === 'failed') {
+                        throw new Error(
+                            'Steam would not load ' + side.who + ' inventory: ' + s.error + '.'
+                            + (s.rateLimited ? ' Steam\u2019s request limit usually clears within a few minutes \u2014 try again then.' : '')
+                        );
+                    }
+                    if (!isReady(side.user)) allReady = false;
+                    lines.push(describeSide(side));
+                }
+                if (allReady) return { UserYou: UserYou, UserThem: UserThem };
+
+                if (Date.now() - Math.max(loader.lastProgressAt, startedAt) > INVENTORY_STALL_MS) {
+                    throw new Error(
+                        'No inventory page finished loading for ' + Math.round(INVENTORY_STALL_MS / 60000)
+                        + ' minutes. Steam may be rate-limiting or the inventory may be temporarily unavailable.'
+                    );
+                }
+
+                const text = 'SCE Tools (v' + SCRIPT_VERSION + '): ' + lines.join(' \u2013 ');
+                if (text !== lastText) {
+                    lastText = text;
+                    setStatus(text);
+                }
+
+                // Let the SCE page's precompute queues (B/L and S buttons)
+                // know a trade tab is actively loading inventories, so they
+                // can pause rather than adding to Steam's rate-limit load
+                // while this is in progress. See TRADE_LOADING_HEARTBEAT_KEY.
+                GM_setValue(TRADE_LOADING_HEARTBEAT_KEY, Date.now());
+
+                await sleep(250);
+            }
+        } finally {
+            GM_deleteValue(TRADE_LOADING_HEARTBEAT_KEY);
+        }
+
+        throw new Error(
+            'Trade inventories did not finish loading within ' + Math.round(INVENTORY_SAFETY_CAP_MS / 60000)
+            + ' minutes. Steam may be rate-limiting or the inventory may be temporarily unavailable.'
+        );
+    }
+
+    // Legacy fallback, used only when the page-level hook could not be
+    // installed: polls Steam's own objects and restarts any stalled load every
+    // RETRY_INTERVAL ms, with a fixed 90 second deadline.
+    async function waitForInventoriesLegacy(UserYou, UserThem, needBotInventory, needYouInventory) {
+        const deadline = Date.now() + 90000;
 
         const RETRY_INTERVAL = 8000;
         let lastRetry = 0;
@@ -2984,20 +3300,9 @@
         const yourInvTab = document.getElementById('inventory_select_your_inventory');
         if (yourInvTab) yourInvTab.addEventListener('click', onYourInventoryTabClick);
 
-        // Helper: attempt to (re)load one user's inventory.
-        // Prefers the direct loadInventory call (same as STM) when the context
-        // already exists; falls back to TradePageSelectInventory otherwise.
-        function triggerLoad(user) {
-            try {
-                var ctx = user.rgContexts && user.rgContexts[753] && user.rgContexts[753][6];
-                if (ctx) {
-                    user.loadInventory(753, 6);
-                } else {
-                    unsafeWindow.TradePageSelectInventory(user, 753, '6');
-                }
-            } catch (_) {
-                try { unsafeWindow.TradePageSelectInventory(user, 753, '6'); } catch (_) {}
-            }
+        // Your own inventory is only needed for give / sell-alongside-buy trades.
+        if (needYouInventory && !hasInventoryObject(UserYou)) {
+            triggerInventoryLoad(UserYou);
         }
 
         // Initial trigger to get the bot's inventory loading (GET only).
@@ -3017,7 +3322,7 @@
         // empirically known to work reliably.
         await sleep(750);
         if (needBotInventory) {
-            triggerLoad(UserThem);
+            triggerInventoryLoad(UserThem);
         }
         lastRetry = Date.now();
 
@@ -3058,7 +3363,7 @@
                 var youReady = youCtx && youCtx.inventory && UserYou.cLoadsInFlight === 0;
                 var themReady = themCtx && themCtx.inventory && UserThem.cLoadsInFlight === 0;
 
-                var allReady = needBotInventory ? (youReady && themReady) : youReady;
+                var allReady = (!needYouInventory || youReady) && (!needBotInventory || themReady);
                 if (allReady) return { UserYou: UserYou, UserThem: UserThem };
 
                 if (needBotInventory && !themReady) {
@@ -3096,9 +3401,9 @@
                     retryNow = false;
                     retryOnVisible = false;
                     lastRetry = Date.now();
-                    if (!youReady && UserYou.cLoadsInFlight === 0) triggerLoad(UserYou);
+                    if (needYouInventory && !youReady && UserYou.cLoadsInFlight === 0) triggerInventoryLoad(UserYou);
                     if (needBotInventory && !themReady && UserThem.cLoadsInFlight === 0) {
-                        triggerLoad(UserThem);
+                        triggerInventoryLoad(UserThem);
                         themRetryCount++;
                     }
                 }
@@ -3456,17 +3761,19 @@
     // Wraps GM_xmlhttpRequest in a Promise.
     // raw: true  → resolves with response text (use for HTML pages).
     // raw: false → resolves with parsed JSON (default).
+    // timeout: optional request timeout in ms (default 15000).
     function gmFetch(url, options) {
         options = options || {};
         const headers = options.headers || {};
         const raw = options.raw || false;
+        const timeout = options.timeout || 15000;
 
         return new Promise(function (resolve, reject) {
             GM_xmlhttpRequest({
                 method: 'GET',
                 url: url,
                 headers: headers,
-                timeout: 15000,
+                timeout: timeout,
                 onload: function (response) {
                     if (response.status === 401) {
                         reject(new Error('Steam says you are not logged in (HTTP 401). Log into Steam Community and Store (these are not the same) and try again.'));
